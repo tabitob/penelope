@@ -51,6 +51,7 @@ import traceback
 import threading
 import subprocess
 import socketserver
+import select as select_module
 
 from math import ceil
 from glob import glob
@@ -568,11 +569,14 @@ class LineBuffer:
 		with self.lock:
 			return b'\n'.join(self.lines)
 
+_stdout_lock = threading.Lock()
+
 def stdout(data, record=True):
-	try:
-		os.write(sys.stdout.fileno(), data)
-	except OSError:
-		pass
+	with _stdout_lock:
+		try:
+			os.write(sys.stdout.fileno(), data)
+		except OSError:
+			pass
 	if record:
 		core.output_line_buffer << data
 
@@ -945,7 +949,7 @@ class MainMenu(BetterCMD):
 			"Session Operations":['run', 'upload', 'download', 'open', 'maintain', 'spawn', 'upgrade', 'exec', 'script', 'portfwd'],
 			"Session Management":['sessions', 'use', 'interact', 'kill', 'dir|.'],
 			"Shell Management"  :['listeners', 'payloads', 'connect', 'Interfaces'],
-			"Miscellaneous"     :['help', 'modules', 'history', 'cd', 'lcd', 'reset', 'reload', 'config', 'SET', 'DEBUG', 'exit|quit|q|Ctrl+D']
+			"Miscellaneous"     :['help', 'modules', 'history', 'cd', 'lcd', 'reset', 'reload', 'config', 'mcp', 'SET', 'DEBUG', 'exit|quit|q|Ctrl+D']
 		}
 
 	@property
@@ -1750,9 +1754,12 @@ class MainMenu(BetterCMD):
 		if ask(f"Exit Penelope?{self.active_sessions} (y/N): ").lower() == 'y':
 			super().do_exit(line)
 			core.stop()
+			stop_mcp_server()
 			for thread in threading.enumerate():
 				if thread.name == 'Core':
-					thread.join()
+					thread.join(timeout=5)
+					if thread.is_alive():
+						cmdlogger.warning("Core thread did not stop in time; exiting anyway")
 			cmdlogger.info("Exited!")
 			remaining_threads = [thread for thread in threading.enumerate()]
 			if options.dev_mode and remaining_threads:
@@ -1842,6 +1849,63 @@ class MainMenu(BetterCMD):
 					print(f"  {key} -> {command}")
 			else:
 				print("Menu shortcuts: none")
+
+	def complete_mcp(self, text, line, begidx, endidx):
+		return [action for action in ('status', 'on', 'off', 'restart') if action.startswith(text)]
+
+	def do_mcp(self, line):
+		"""
+		[status|on|off|restart] [--host HOST] [--port PORT] [--token TOKEN]
+		Start, stop or inspect the MCP server from the Main Menu
+
+		The MCP server exposes live sessions to an MCP client (e.g. Claude Code).
+		It can be enabled after startup without restarting Penelope.
+
+		Examples:
+
+			mcp			Show MCP server status
+			mcp on			Start MCP on the saved/default host, port and token
+			mcp on -p 5555		Start MCP on port 5555
+			mcp off			Stop the MCP server
+			mcp restart		Restart the MCP server
+		"""
+		try:
+			parts = shlex.split(line or '')
+		except ValueError as e:
+			cmdlogger.error(f"Invalid arguments: {e}")
+			return
+		action = parts[0].lower() if parts else 'status'
+		rest = parts[1:]
+		if action in ('status', 'info'):
+			if mcp_server and mcp_server.running:
+				print(f"MCP server: running on {paint(mcp_server.url()).blue}")
+				print(f"Token: {mcp_server.token}")
+				print(f"Register: {mcp_server.register_command()}")
+			else:
+				print("MCP server: not running (use 'mcp on')")
+			return
+		if action not in ('on', 'start', 'enable', 'off', 'stop', 'disable', 'restart'):
+			cmdlogger.error("Usage: mcp [status|on|off|restart] [--host HOST] [--port PORT] [--token TOKEN]")
+			return
+		parser = ArgumentParser(prog=f"mcp {action}", add_help=False)
+		parser.add_argument("-H", "--host", default=None)
+		parser.add_argument("-p", "--port", type=int, default=None)
+		parser.add_argument("-t", "--token", default=None)
+		try:
+			args = parser.parse_args(rest)
+		except SystemExit:
+			return
+		if action in ('off', 'stop', 'disable'):
+			if stop_mcp_server():
+				logger.info("MCP server stopped")
+			else:
+				cmdlogger.warning("MCP server is not running")
+			return
+		if action == 'restart':
+			stop_mcp_server()
+		srv = start_mcp_server(host=args.host, port=args.port, token=args.token)
+		if not srv.running:
+			logger.error("Failed to start MCP server")
 
 	def do_SET(self, line):
 		"""
@@ -1995,7 +2059,8 @@ class ControlQueue:
 	def __init__(self):
 		self._out, self._in = os.pipe()
 		self.queue = queue.Queue() # TODO
-		self._lock = threading.Lock()
+		# RLock: signal handlers (SIGWINCH) may enqueue while a lock is held.
+		self._lock = threading.RLock()
 
 	def fileno(self):
 		return self._out
@@ -2086,7 +2151,14 @@ class Core:
 	def __init__(self):
 		self.started = False
 		self.control = ControlQueue()
-		self.rlist = [self.control]
+		# Dedicated SIGWINCH wakeup pipe: the signal handler only writes one
+		# byte here, so it never touches a Python lock (queue.Queue, wlock, etc.).
+		self.winch_r, self.winch_w = os.pipe()
+		try:
+			os.set_blocking(self.winch_w, False)
+		except (AttributeError, OSError):
+			pass
+		self.rlist = [self.control, self.winch_r]
 		self.wlist = []
 
 		self.attached_session = None
@@ -2142,7 +2214,7 @@ class Core:
 
 	def start(self):
 		self.started = True
-		threading.Thread(target=self.loop, name="Core").start()
+		threading.Thread(target=self.loop, name="Core", daemon=True).start()
 		threading.Thread(target=self.sample_signals, name="SignalSampler", daemon=True).start()
 
 	def sample_signals(self):
@@ -2168,15 +2240,49 @@ class Core:
 				prev.pop(sid, None)
 			time.sleep(2)
 
+	def _select_ready(self, rlist, wlist, timeout=None):
+		"""select() with a poll() fallback so fd numbers >= 1024 don't wedge Core."""
+		try:
+			return select_module.select(rlist, wlist, [], timeout)
+		except ValueError:
+			poll = getattr(select_module, 'poll', None)
+			if poll is None:
+				raise
+			poller = poll()
+			fd_map = {}
+			for obj in rlist:
+				fd = obj if isinstance(obj, int) else obj.fileno()
+				poller.register(fd, select_module.POLLIN)
+				fd_map[fd] = [obj, True, False]
+			for obj in wlist:
+				fd = obj if isinstance(obj, int) else obj.fileno()
+				if fd in fd_map:
+					fd_map[fd][2] = True
+					poller.modify(fd, select_module.POLLIN | select_module.POLLOUT)
+				else:
+					poller.register(fd, select_module.POLLOUT)
+					fd_map[fd] = [obj, False, True]
+			r, w = [], []
+			for fd, event in poller.poll(timeout):
+				entry = fd_map.get(fd)
+				if not entry:
+					continue
+				obj, is_r, is_w = entry
+				if is_r and event & (select_module.POLLIN | select_module.POLLHUP | select_module.POLLERR | select_module.POLLNVAL):
+					r.append(obj)
+				if is_w and event & (select_module.POLLOUT | select_module.POLLHUP | select_module.POLLERR | select_module.POLLNVAL):
+					w.append(obj)
+			return r, w, []
+
 	def loop(self):
 
 		while self.started:
 			try:
-				readables, writables, _ = select(self.rlist, self.wlist, [])
+				readables, writables, _ = self._select_ready(self.rlist, self.wlist)
 			except (ValueError, OSError):
 				def _valid_fd(x):
 					try:
-						return x.fileno() >= 0
+						return (x >= 0) if isinstance(x, int) else (x.fileno() >= 0)
 					except Exception:
 						return False
 				for lst in (self.rlist, self.wlist):
@@ -2189,6 +2295,17 @@ class Core:
 				continue
 
 			for readable in readables:
+
+				# SIGWINCH wakeup pipe
+				if isinstance(readable, int) and readable == self.winch_r:
+					try:
+						os.read(self.winch_r, 1024)
+					except OSError:
+						pass
+					session = self.attached_session
+					if session is not None and session.type == 'PTY':
+						session.update_pty_size()
+					continue
 
 				# The control queue
 				if readable is self.control:
@@ -2210,15 +2327,20 @@ class Core:
 						_socket, endpoint = readable.socket.accept()
 					except BlockingIOError:
 						continue
-					except OSError:
+					except OSError as e:
+						logger.debug(f"Listener accept failed on {readable}: {e}")
 						continue
 					if sum(1 for s in list(self.sessions.values()) if s.ip == endpoint[0]) >= options.max_sessions:
 						_socket.close()
-						logger.debug(f"Rejected {endpoint}: max sessions per host ({options.max_sessions}) reached")
+						logger.warning(f"Rejected {endpoint}: max sessions per host ({options.max_sessions}) reached")
 						continue
 					thread_name = f"NewCon{endpoint}"
 					logger.debug(f"New thread: {thread_name}")
-					threading.Thread(target=Session, args=(_socket, *endpoint, readable), name=thread_name).start()
+					try:
+						threading.Thread(target=Session, args=(_socket, *endpoint, readable), name=thread_name, daemon=True).start()
+					except RuntimeError as e:
+						logger.error(f"Cannot start session thread: {e}")
+						_socket.close()
 
 				# STDIN
 				elif readable is sys.stdin:
@@ -2227,7 +2349,14 @@ class Core:
 						if session.type == 'Readline':
 							continue
 
-						data = os.read(sys.stdin.fileno(), options.network_buffer_size)
+						try:
+							data = os.read(sys.stdin.fileno(), options.network_buffer_size)
+						except OSError:
+							session.detach()
+							continue
+						if not data:
+							session.detach()
+							continue
 
 						escape = options.escape
 						is_escape = data == escape.get('sequence') or data in (escape.get('alternates') or ())
@@ -2290,22 +2419,30 @@ class Core:
 						else readable.shell_response_buf
 
 						if readable.agent:
-							for _type, _value in readable.messenger.feed(data):
-								#print(_type, _value)
-								if _type == Messenger.SHELL:
-									if not _value: # TEMP
-										readable.kill()
-										break
-									target.write(_value)
+							try:
+								for _type, _value in readable.messenger.feed(data):
+									#print(_type, _value)
+									if _type == Messenger.SHELL:
+										if not _value: # TEMP
+											readable.kill()
+											break
+										if target is readable.subchannel:
+											readable._mirror_shell(_value)
+										target.write(_value)
 
-								elif _type == Messenger.STREAM:
-									stream_id, stream_data = _value[:Messenger.STREAM_BYTES], _value[Messenger.STREAM_BYTES:]
-									#print((repr(stream_id), repr(stream_data)))
-									try:
-										readable.streams[stream_id] << stream_data
-									except (OSError, KeyError):
-										logger.debug(f"Cannot write to stream; Stream <{stream_id}> died prematurely")
+									elif _type == Messenger.STREAM:
+										stream_id, stream_data = _value[:Messenger.STREAM_BYTES], _value[Messenger.STREAM_BYTES:]
+										#print((repr(stream_id), repr(stream_data)))
+										try:
+											readable.streams[stream_id] << stream_data
+										except (OSError, KeyError):
+											logger.debug(f"Cannot write to stream; Stream <{stream_id}> died prematurely")
+							except Exception as e:
+								logger.debug(f"Agent framing error on session {readable.id}: {e}")
+								readable.kill()
 						else:
+							if target is readable.subchannel:
+								readable._mirror_shell(data)
 							target.write(data)
 
 					shell_output = readable.shell_response_buf.getvalue() # TODO
@@ -2361,11 +2498,32 @@ class Core:
 		for fileserver in list(self.fileservers.values()):
 			fileserver.stop()
 
+		# Sessions still initializing are in rlist but not yet in sessions.
+		# Close them in the Core thread before it exits so their non-daemon
+		# setup code is unblocked.
+		self.control << self.abort_pending
 		self.control << (lambda: setattr(self, 'started', False))
 
 		menu.stop = True
 		menu.cmdqueue.append("")
 		menu.active.set()
+
+	def abort_pending(self):
+		for obj in list(self.rlist):
+			if obj.__class__ is Session:
+				try:
+					obj.abort()
+				except Exception as e:
+					logger.debug(f"Pending session abort failed: {e}")
+				try:
+					self.rlist.remove(obj)
+				except ValueError:
+					pass
+				if obj in self.wlist:
+					try:
+						self.wlist.remove(obj)
+					except ValueError:
+						pass
 
 def handle_bind_errors(func):
 	@wraps(func)
@@ -2441,7 +2599,7 @@ def Connect(host, port):
 		if not core.started:
 			core.start()
 		logger.info(f"Connected to {paint(host).blue}:{paint(port).orange} {EMOJIS['target']}")
-		threading.Thread(target=Session, args=(_socket, host, port), name=f"NewCon{(host, port)}").start()
+		threading.Thread(target=Session, args=(_socket, host, port), name=f"NewCon{(host, port)}", daemon=True).start()
 		return True
 	_socket.close()
 	return False
@@ -2519,7 +2677,7 @@ class TCPListener:
 
 		logger.info(f"Listening for reverse shells on {paint(self.host).blue}{paint(':').white}{paint(self.port).orange} {specific}")
 
-		self.socket.listen(5)
+		self.socket.listen(socket.SOMAXCONN)
 
 		self.id = core.new_listenerID
 		core.rlist.append(self)
@@ -2637,6 +2795,10 @@ class Channel:
 		self.can_use = True
 		self.active = True
 		self.control = ControlQueue()
+		self._queue = queue.Queue()
+		self._writer = None
+		self._closed = False
+		self._write_lock = threading.Lock()
 
 	def fileno(self):
 		return self._read
@@ -2644,12 +2806,52 @@ class Channel:
 	def read(self):
 		return os.read(self._read, options.network_buffer_size)
 
+	def _writer_loop(self):
+		while True:
+			data = self._queue.get()
+			if data is None:
+				return
+			view = memoryview(data)
+			while view:
+				try:
+					sent = os.write(self._write, view)
+				except BlockingIOError:
+					try:
+						select.select([], [self._write], [], 0.2)
+					except (OSError, ValueError):
+						return
+					continue
+				except OSError:
+					return
+				if sent <= 0:
+					return
+				view = view[sent:]
+
 	def write(self, data):
-		os.write(self._write, data)
+		"""Queue data for the pipe without ever blocking the Core thread."""
+		if not data or self._closed:
+			return
+		with self._write_lock:
+			if self._closed:
+				return
+			if self._writer is None:
+				self._writer = threading.Thread(target=self._writer_loop, name='ChannelWriter', daemon=True)
+				self._writer.start()
+			self._queue.put(bytes(data))
 
 	def close(self):
-		os.close(self._read)
-		os.close(self._write)
+		if self._closed:
+			return
+		self._closed = True
+		try:
+			self._queue.put(None)
+		except Exception:
+			pass
+		for fd in (self._read, self._write):
+			try:
+				os.close(fd)
+			except OSError:
+				pass
 
 class Session:
 
@@ -2691,7 +2893,7 @@ class Session:
 
 			self.last_lines = LineBuffer(options.attach_lines)
 			self.lock = threading.Lock()
-			self.wlock = threading.Lock()
+			self.wlock = threading.RLock()
 			self.data_route_lock = threading.Lock()
 			self.log_lock = threading.Lock()
 			self.logfile = io.BytesIO()
@@ -2739,6 +2941,9 @@ class Session:
 			self.attaching = False
 			self.mcp_executing = False
 			self._mcp_input_warned = False
+			self._mcp_active = 0
+			self._mcp_lock = threading.Lock()
+			self._mirror = None
 			self._tmp_live = None
 
 			core.rlist.append(self)
@@ -2851,6 +3056,89 @@ class Session:
 
 	def __bool__(self):
 		return not getattr(self, '_closing', False) and self.socket.fileno() != -1 # and self.OS)
+
+	def mcp_begin(self):
+		with self._mcp_lock:
+			self._mcp_active += 1
+			self.mcp_executing = True
+			self._mcp_input_warned = False
+
+	def mcp_end(self):
+		with self._mcp_lock:
+			self._mcp_active = max(0, self._mcp_active - 1)
+			if self._mcp_active == 0:
+				self.mcp_executing = False
+				self._mcp_input_warned = False
+
+	def _mirror_shell(self, data):
+		"""Mirror clean interactive-shell output to the attached user terminal."""
+		state = self._mirror
+		if not state or not data:
+			return
+		buf = state['buf'] + data
+		out = bytearray()
+		if state['state'] == 'wait_start':
+			idx = buf.find(state['start'])
+			if idx < 0:
+				keep = len(state['start']) - 1
+				state['buf'] = buf[-keep:] if keep > 0 else b''
+				return
+			buf = buf[idx + len(state['start']):]
+			state['state'] = 'stream'
+		if state['state'] == 'stream':
+			idx = buf.find(state['end'])
+			if idx < 0:
+				keep = len(state['end']) - 1
+				if keep and len(buf) > keep:
+					out += buf[:-keep]
+					buf = buf[-keep:]
+				elif not keep:
+					out += buf
+					buf = b''
+				state['buf'] = buf
+			else:
+				out += buf[:idx]
+				buf = buf[idx + len(state['end']):]
+				state['state'] = 'after_end'
+				out += buf
+				state['buf'] = b''
+		elif state['state'] == 'after_end':
+			out += buf
+			state['buf'] = b''
+		if out:
+			data = bytes(out)
+			if self.is_attached:
+				stdout(data)
+			self.record(data)
+
+	def abort(self):
+		"""Tear down a session that is still initializing (called from Core)."""
+		self._closing = True
+		subchannel = getattr(self, 'subchannel', None)
+		if subchannel is not None:
+			try:
+				subchannel.control.close()
+			except Exception:
+				pass
+			try:
+				subchannel.close()
+			except Exception:
+				pass
+		stream_lock = getattr(self, 'stream_lock', None)
+		streams = []
+		if stream_lock is not None:
+			with stream_lock:
+				streams = list(self.streams.values())
+				self.streams.clear()
+		for stream in streams:
+			try:
+				stream.close()
+			except Exception:
+				pass
+		try:
+			self.socket.close()
+		except OSError:
+			pass
 
 	def __repr__(self):
 		try:
@@ -3457,7 +3745,8 @@ class Session:
 		stdin_stream=None,	# stdin_stream object
 		stdout_stream=None,	# stdout_stream object
 		stderr_stream=None,	# stderr_stream object
-		agent_control=None	# control queue
+		agent_control=None,	# control queue
+		mirror=False		# mirror output to the attached user terminal
 	):
 		if self.agent and not agent_typing: # Environment will not be the same as the PTY shell
 			if cmd:
@@ -3649,13 +3938,13 @@ class Session:
 				return False
 
 			self.subchannel.control.clear()
-			with self.data_route_lock:
-				self.subchannel.active = True
-			self.subchannel.result = None
 			buffer = io.BytesIO()
 			_start = time.perf_counter()
+			initial_cmd = cmd
+			token = None
 
-			# Constructing the payload
+			# Construct the payload before activating the subchannel: a validation
+			# error must never leave shell output routed to a reader that is gone.
 			if cmd is not None:
 				if force_cmd and self.subtype == 'psh':
 					cmd_b64 = base64.b64encode(cmd.encode()).decode()
@@ -3711,87 +4000,111 @@ class Session:
 				logger.debug(f"{paint('Command sent').yellow}: {cmd.decode()}")
 				if self.agent and agent_typing:
 					cmd = Messenger.message(Messenger.SHELL, cmd)
-				self.send(cmd)
 
-			data_timeout = self.timeout_short if timeout is False else timeout
-			continuation_timeout = options.latency
-			timeout = data_timeout
+			with self.data_route_lock:
+				self.subchannel.active = True
+				self.subchannel.result = None
+				self._mirror = None
+				if mirror and cmd is not None and not raw and token:
+					self._mirror = {
+						'start': f"{token[1]}{token[3]}".encode(),
+						'end': f"{token[3]}{token[1]}".encode(),
+						'buf': b'',
+						'state': 'wait_start',
+					}
 
-			last_data = time.perf_counter()
-			need_check = False
-			first_byte = True
+			if self._mirror is not None:
+				if self.is_attached:
+					stdout(f"\r\n[MCP] {initial_cmd}\r\n".encode())
+				self.record(f"[MCP] {initial_cmd}\n".encode(), _input=True)
+
 			try:
-				while self.subchannel.result is None:
-					logger.debug(paint(f"Waiting for data (timeout={timeout})...").blue)
-					readables, _, _ = select([self.subchannel.control, self.subchannel], [], [], timeout)
+				if cmd is not None:
+					self.send(cmd)
 
-					if self.subchannel.control in readables:
-						command = self.subchannel.control.get()
-						logger.debug(f"Subchannel Control Queue: {command}")
+				data_timeout = self.timeout_short if timeout is False else timeout
+				continuation_timeout = options.latency
+				timeout = data_timeout
 
-						if command == 'stop':
-							self.subchannel.result = False
-							break
+				last_data = time.perf_counter()
+				need_check = False
+				first_byte = True
+				try:
+					while self.subchannel.result is None:
+						logger.debug(paint(f"Waiting for data (timeout={timeout})...").blue)
+						readables, _, _ = select([self.subchannel.control, self.subchannel], [], [], timeout)
 
-					if self.subchannel in readables:
-						now = time.perf_counter()
-						if first_byte:
-							rtt = now - last_data
-							self.latency = rtt if self.latency is None else 0.7 * self.latency + 0.3 * rtt
-							first_byte = False
-						logger.debug(f"Latency: {now - last_data}")
-						last_data = now
+						if self.subchannel.control in readables:
+							command = self.subchannel.control.get()
+							logger.debug(f"Subchannel Control Queue: {command}")
 
-						data = self.subchannel.read()
-						buffer.write(data)
-						logger.debug(f"{paint('Received').GREEN} -> {data}")
+							if command == 'stop':
+								self.subchannel.result = False
+								break
 
-						if timeout == data_timeout:
-							timeout = continuation_timeout
-							need_check = True
+						if self.subchannel in readables:
+							now = time.perf_counter()
+							if first_byte:
+								rtt = now - last_data
+								self.latency = rtt if self.latency is None else 0.7 * self.latency + 0.3 * rtt
+								first_byte = False
+							logger.debug(f"Latency: {now - last_data}")
+							last_data = now
 
-					else:
-						if timeout == data_timeout:
-							logger.debug(paint("TIMEOUT").RED)
-							self.subchannel.result = False
-							break
+							data = self.subchannel.read()
+							buffer.write(data)
+							logger.debug(f"{paint('Received').GREEN} -> {data}")
+
+							if timeout == data_timeout:
+								timeout = continuation_timeout
+								need_check = True
+
 						else:
-							need_check = True
-							timeout = data_timeout
-
-					if need_check:
-						need_check = False
-
-						if raw and self.echoing and cmd:
-							result = buffer.getvalue()
-							if re.search(echoed_cmd_regex + (b'.' if self.interactive else b''), result, re.DOTALL):
-								self.subchannel.result = re.sub(echoed_cmd_regex, b'', result)
+							if timeout == data_timeout:
+								logger.debug(paint("TIMEOUT").RED)
+								self.subchannel.result = False
 								break
 							else:
-								logger.debug("The echoable is not exhausted")
-								continue
-						if not raw:
-							check = self.subchannel.pattern.search(buffer.getvalue())
-							if check:
-								logger.debug(paint('Got all data!').green)
-								self.subchannel.result = check[1]
-								break
-							logger.debug(paint('We didn\'t get all data; continue receiving').yellow)
+								need_check = True
+								timeout = data_timeout
 
-						elif expect_func:
-							if expect_func(buffer.getvalue()):
-								logger.debug(paint("The expected strings found in data").yellow)
+						if need_check:
+							need_check = False
+
+							if raw and self.echoing and cmd:
+								result = buffer.getvalue()
+								if re.search(echoed_cmd_regex + (b'.' if self.interactive else b''), result, re.DOTALL):
+									self.subchannel.result = re.sub(echoed_cmd_regex, b'', result)
+									break
+								else:
+									logger.debug("The echoable is not exhausted")
+									continue
+							if not raw:
+								check = self.subchannel.pattern.search(buffer.getvalue())
+								if check:
+									logger.debug(paint('Got all data!').green)
+									self.subchannel.result = check[1]
+									break
+								logger.debug(paint('We didn\'t get all data; continue receiving').yellow)
+
+							elif expect_func:
+								if expect_func(buffer.getvalue()):
+									logger.debug(paint("The expected strings found in data").yellow)
+									self.subchannel.result = buffer.getvalue()
+								else:
+									logger.debug(paint('No expected strings found in data. Receive again...').yellow)
+
+							else:
+								logger.debug(paint('Maybe got all data !?').yellow)
 								self.subchannel.result = buffer.getvalue()
-							else:
-								logger.debug(paint('No expected strings found in data. Receive again...').yellow)
-
-						else:
-							logger.debug(paint('Maybe got all data !?').yellow)
-							self.subchannel.result = buffer.getvalue()
-							break
-			except Exception:
-				self.subchannel.can_use = False
-				self.subchannel.result = False
+								break
+				except Exception:
+					self.subchannel.can_use = False
+					self.subchannel.result = False
+			finally:
+				with self.data_route_lock:
+					self.subchannel.active = False
+					self._mirror = None
 
 			_stop = time.perf_counter()
 			logger.debug(f"{paint('FINAL TIME: ').white_BLUE}{_stop - _start}")
@@ -4298,10 +4611,10 @@ class Session:
 
 	def detach(self):
 		if self and self.OS == 'Unix' and self.agent:
-			threading.Thread(target=self.sync_cwd).start()
+			threading.Thread(target=self.sync_cwd, daemon=True).start()
 
 		if self and self.OS == 'Windows' and self.type != 'PTY':
-			threading.Thread(target=self.get_subtype).start()
+			threading.Thread(target=self.get_subtype, daemon=True).start()
 
 		if threading.current_thread().name != 'Core':
 			core.control << (lambda: core.sessions[self.id].detach())
@@ -4459,7 +4772,7 @@ class Session:
 					'stdin_stream': stdin_stream,
 					'stdout_stream': stdout_stream,
 					'stderr_stream': stderr_stream
-				}).start()
+				}, daemon=True).start()
 
 				logger.trace(paint(f"⇣ Downloading to {local_download_folder}").cyan)
 				def drain_stderr():
@@ -4479,7 +4792,7 @@ class Session:
 						else:
 							error_buffer += dec.decode(b'', final=True)
 							break
-				stderr_thread = threading.Thread(target=drain_stderr)
+				stderr_thread = threading.Thread(target=drain_stderr, daemon=True)
 				stderr_thread.start()
 
 				tar_source, mode = stdout_stream, "r|gz"
@@ -4965,7 +5278,7 @@ class Session:
 					'stdin_stream': stdin_stream,
 					'stdout_stream': stdout_stream,
 					'stderr_stream': stderr_stream
-				}).start()
+				}, daemon=True).start()
 
 				logger.trace(paint(f"⇥ Uploading to {destination}").cyan)
 				tar_destination, mode = stdin_stream, "r|gz"
@@ -5018,7 +5331,7 @@ class Session:
 									logger.error(str(paint('<REMOTE>').cyan) + ' ' + str(paint(err_buf.decode(errors='replace')).red))
 								err_open = False
 
-				monitor_thread = threading.Thread(target=monitor_remote)
+				monitor_thread = threading.Thread(target=monitor_remote, daemon=True)
 				monitor_thread.start()
 			else:
 				tar_buffer = io.BytesIO()
@@ -5302,7 +5615,7 @@ class Session:
 				'stdin_src': input_file,
 				'stdout_dst': output_file,
 				'stderr_dst': output_file
-			})
+			}, daemon=True)
 			thread.start()
 
 		except Exception as e:
@@ -5517,7 +5830,7 @@ class Session:
 				logger.info(f"Setup Port Forwarding: {lhost}:{lport} {'->' if _type=='L' else '<-'} {rhost}:{rport}")
 				server.serve_forever()
 
-		portfwd_thread = threading.Thread(target=server_thread)
+		portfwd_thread = threading.Thread(target=server_thread, daemon=True)
 		portfwd_thread.start()
 
 	def maintain(self):
@@ -5602,7 +5915,7 @@ class Session:
 			fwd.stop()
 
 		if self.OS and hasattr(self, 'name'):
-			threading.Thread(target=self.maintain).start()
+			threading.Thread(target=self.maintain, daemon=True).start()
 		return True
 
 
@@ -5701,7 +6014,7 @@ class Stream:
 				self.writebuf = queue.Queue()
 			self.writebuf.put(data)
 			if self.feed_thread is None:
-				self.feed_thread = threading.Thread(target=self.feed, name="feed stream -> " + repr(self.id))
+				self.feed_thread = threading.Thread(target=self.feed, name="feed stream -> " + repr(self.id), daemon=True)
 				self.feed_thread.start()
 		finally:
 			self._feed_lock.release()
@@ -6724,7 +7037,7 @@ class FileServer:
 		return '\n'.join(output)
 
 	def start(self):
-		threading.Thread(target=self._start).start()
+		threading.Thread(target=self._start, daemon=True).start()
 
 	def _start(self):
 		filemap, host, port, url_prefix, quiet = self.filemap, self.host, self.port, self.url_prefix, self.quiet
@@ -6993,6 +7306,9 @@ class MCPServer:
 		self.host = host
 		self.port = port
 		self.token = token or secrets.token_urlsafe(32)
+		self.httpd = None
+		self.thread = None
+		self.running = False
 
 	@staticmethod
 	def config_path():
@@ -7106,13 +7422,11 @@ class MCPServer:
 			persistent = self._persistent(s, probe=True)
 			effective_mode = mode
 			if mode == 'session' and persistent:
-				s.mcp_executing = True
-				s._mcp_input_warned = False
+				s.mcp_begin()
 				try:
-					result = s.exec(cmd, value=True, agent_typing=True, timeout=timeout)
+					result = s.exec(cmd, value=True, agent_typing=True, timeout=timeout, mirror=True)
 				finally:
-					s.mcp_executing = False
-					s._mcp_input_warned = False
+					s.mcp_end()
 			else:
 				effective_mode = 'agent' if mode == 'agent' else 'fallback'
 				result = s.exec(cmd, value=True, timeout=timeout)
@@ -7136,13 +7450,11 @@ class MCPServer:
 			same_session = self._bool_arg(args, 'same_session', True)
 			remote_path = args.get('remote_path') or None
 			if same_session and s.OS == 'Unix':
-				s.mcp_executing = True
-				s._mcp_input_warned = False
+				s.mcp_begin()
 				try:
 					uploaded = s.upload(local_path, remote_path=remote_path, same_session=True)
 				finally:
-					s.mcp_executing = False
-					s._mcp_input_warned = False
+					s.mcp_end()
 			else:
 				uploaded = s.upload(local_path, remote_path=remote_path)
 			return {'uploaded': uploaded, 'same_session': same_session}
@@ -7157,13 +7469,11 @@ class MCPServer:
 					'file transfer needs a persistent shell. Run spawn first.'}
 			same_session = self._bool_arg(args, 'same_session', True)
 			if same_session and s.OS == 'Unix':
-				s.mcp_executing = True
-				s._mcp_input_warned = False
+				s.mcp_begin()
 				try:
 					downloaded = s.download(remote, same_session=True)
 				finally:
-					s.mcp_executing = False
-					s._mcp_input_warned = False
+					s.mcp_end()
 			else:
 				downloaded = s.download(remote)
 			return {'downloaded': [str(p) for p in downloaded], 'same_session': same_session}
@@ -7212,6 +7522,8 @@ class MCPServer:
 
 	def start(self):
 		"""Bind and serve in a background thread; resolves self.port if it was 0. Returns self."""
+		if self.running:
+			return self
 		import hmac
 		from http.server import BaseHTTPRequestHandler
 		try:
@@ -7276,9 +7588,16 @@ class MCPServer:
 				if not isinstance(sys.exc_info()[1], (ConnectionResetError, BrokenPipeError, ConnectionAbortedError)):
 					super().handle_error(request, client_address)
 
-		srv = _Server((self.host, self.port), Handler)
+		try:
+			srv = _Server((self.host, self.port), Handler)
+		except OSError as e:
+			logger.error(f"Cannot start MCP server on {self.host}:{self.port}: {e}")
+			return self
+		self.httpd = srv
 		self.port = srv.server_address[1]
-		threading.Thread(target=srv.serve_forever, daemon=True, name='MCP').start()
+		self.thread = threading.Thread(target=srv.serve_forever, daemon=True, name='MCP')
+		self.thread.start()
+		self.running = True
 
 		if self.host not in ('127.0.0.1', 'localhost', '::1') and not self.host.startswith('127.'):
 			logger.warning(f"MCP is bound to {self.host} (non-loopback) and is reachable over the network. "
@@ -7289,10 +7608,75 @@ class MCPServer:
 		print(f'claude mcp add --transport http penelope {url} --header "Authorization: Bearer {self.token}"')
 		return self
 
+	def stop(self):
+		"""Stop the HTTP server and release its port. Safe to call more than once."""
+		if not self.running:
+			return False
+		self.running = False
+		try:
+			self.httpd.shutdown()
+		except Exception:
+			pass
+		try:
+			self.httpd.server_close()
+		except Exception:
+			pass
+		if self.thread and self.thread.is_alive() and self.thread is not threading.current_thread():
+			self.thread.join(timeout=2)
+		self.httpd = None
+		self.thread = None
+		logger.info("MCP server stopped")
+		return True
+
+	def url(self):
+		return f"http://{self.host}:{self.port}/"
+
+	def register_command(self):
+		return f'claude mcp add --transport http penelope {self.url()} --header "Authorization: Bearer {self.token}"'
+
+
+mcp_server = None
+
+def start_mcp_server(host=None, port=None, token=None, save=True):
+	global mcp_server
+	if mcp_server and mcp_server.running:
+		logger.warning("MCP server is already running")
+		return mcp_server
+	cfg = MCPServer.load_config()
+	host = host or options.mcp_host or cfg.get('host') or '127.0.0.1'
+	port = port if port is not None else (options.mcp_port or cfg.get('port') or 0)
+	token = token or options.mcp_token or os.environ.get('PENELOPE_MCP_TOKEN') or cfg.get('token')
+	srv = MCPServer(host=host, port=port, token=token)
+	srv.start()
+	if srv.running:
+		options.mcp = True
+		options.mcp_host = srv.host
+		options.mcp_port = srv.port
+		options.mcp_token = srv.token
+		if save:
+			srv.save_config()
+		mcp_server = srv
+	return srv
+
+def stop_mcp_server():
+	global mcp_server
+	srv = mcp_server
+	was_running = bool(srv and srv.running)
+	if was_running:
+		srv.stop()
+	mcp_server = None
+	options.mcp = False
+	return was_running
+
 
 def WinResize(num, stack):
-	if core.attached_session is not None and core.attached_session.type == "PTY":
-		core.attached_session.update_pty_size()
+	# Only write a byte to a non-blocking pipe here. Calling ControlQueue or
+	# Session.send from a signal handler can interrupt queue.Queue/wlock and
+	# deadlock the whole process (upstream issue #155).
+	try:
+		os.write(core.winch_w, b'\x00')
+	except OSError:
+		pass
 
 
 def custom_excepthook(*args):
@@ -8263,12 +8647,7 @@ def main():
 			signal.signal(_sig, _terminate)
 
 	if options.mcp:
-		cfg = MCPServer.load_config()
-		MCPServer(
-			host  = options.mcp_host  or cfg.get('host')  or '127.0.0.1',
-			port  = options.mcp_port  or cfg.get('port')  or 0,
-			token = options.mcp_token or os.environ.get('PENELOPE_MCP_TOKEN') or cfg.get('token'),
-		).start().save_config()
+		start_mcp_server(save=True)
 
 	# Show Version
 	if options.version:

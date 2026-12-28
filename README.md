@@ -80,7 +80,7 @@ pipx install penelope-shell-handler
 - Serve files and folders over HTTP (`-s`)
 - Can be imported by Python exploits to handle shells in the same terminal (see [extras/exploit_examples](https://github.com/brightio/penelope/tree/main/extras/exploit_examples))
 - Can be used with Metasploit exploits by disabling the default handler with `set DisablePayloadHandler True`
-- Expose live sessions to an MCP client like Claude Code with the `--mcp` switch (local HTTP, token-authenticated), driving the same shells alongside you. MCP commands and transfers run inside the interactive shell by default, so the user/cwd/state you changed (for example `su root` or `cd`) is shared with the AI
+- Expose live sessions to an MCP client like Claude Code with the `--mcp` switch or the Main Menu `mcp on` command (local HTTP, token-authenticated), driving the same shells alongside you. MCP commands and transfers run inside the interactive shell by default, so the user/cwd/state you changed (for example `su root` or `cd`) is shared with the AI, and session-mode output is mirrored live into your attached terminal
 - User-editable JSON config (`~/.penelope/config.json`) for options, keybindings and MCP defaults, in addition to the Python `peneloperc`
 
 ### Modules
@@ -215,6 +215,7 @@ Notes:
 ||`SET`|Show or set option values|
 ||`reload`|Reload `config.json` and the rc file|
 ||`config`|Show/create the user config file (`config`, `config init`, `config reload`)|
+||`mcp`|Start/stop/inspect the MCP server (`mcp status`, `mcp on`, `mcp off`, `mcp restart`)|
 ||`reset`|Reset the local terminal|
 ||`DEBUG`|Open the debug console|
 ||`exit` \| `quit` \| `q` \| `Ctrl+D`|Exit Penelope|
@@ -288,7 +289,8 @@ Penelope is designed to provide direct and flexible interaction with remote shel
 - **Unencrypted connections:** Standard reverse and bind shell connections are not encrypted. Avoid using them over untrusted networks unless the traffic is protected by a secure tunnel or VPN.
 
 - **MCP server (`--mcp`):** When enabled, the MCP server grants full control over every active session (command execution, file transfer) to any client holding the bearer token, which is stored in `~/.penelope/mcp.json` (`0600`). It binds to `127.0.0.1` and is token-authenticated. Keep the token secret and avoid exposing the server on untrusted networks.
-- **MCP same-session mode:** By default MCP `exec_in_session` types into the interactive shell (`mode="session"`) and transfers use the same shell (`same_session=true`), so the AI inherits the current user/cwd/env. While an MCP tool is driving the session, keyboard input in that attached session is ignored until the command finishes (the detach key still works). Use `mode="agent"` / `same_session=false` to run isolated from the interactive shell instead.
+ - **MCP same-session mode:** By default MCP `exec_in_session` types into the interactive shell (`mode="session"`) and transfers use the same shell (`same_session=true`), so the AI inherits the current user/cwd/env. Session-mode commands and output are mirrored into the attached terminal (prefixed with `[MCP]`) and written to the session log, so you can watch the AI work in the same shell. While an MCP tool is driving the session, keyboard input in that attached session is ignored until the command finishes (the detach key still works). Use `mode="agent"` / `same_session=false` to run isolated from the interactive shell instead.
+- **Enabling MCP at runtime:** Start Penelope normally, then in the Main Menu run `mcp on` (or `mcp on -p 5555 -t <token>`). `mcp status` prints the URL and client registration command, and `mcp off` stops the server and releases the port.
 
 > ⚖️ **Disclaimer:** Penelope is intended for authorized security testing, research and educational purposes only. Do not use it against systems without explicit permission.
 

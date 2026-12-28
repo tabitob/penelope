@@ -59,13 +59,14 @@ def free_port():
 
 
 class PenelopeProcess:
-	def __init__(self, hide_bins=None, extra_args=None):
+	def __init__(self, hide_bins=None, extra_args=None, mcp=True):
 		self.listener_port = free_port()
 		self.mcp_port = free_port()
 		self.token = "test-token-" + os.urandom(8).hex()
 		self.home = tempfile.mkdtemp(prefix="penelope-test-home-")
 		self.hide_bins = list(hide_bins or [])
 		self.extra_args = list(extra_args or [])
+		self.mcp = mcp
 		self.master = None
 		self.proc = None
 		self.output = b""
@@ -82,12 +83,15 @@ class PenelopeProcess:
 		args = [
 			sys.executable, str(PENELOPE),
 			"-p", str(self.listener_port),
-			"--mcp",
-			"--mcp-host", "127.0.0.1",
-			"--mcp-port", str(self.mcp_port),
-			"--mcp-token", self.token,
 			"--no-standalone-python",
 		]
+		if self.mcp:
+			args += [
+				"--mcp",
+				"--mcp-host", "127.0.0.1",
+				"--mcp-port", str(self.mcp_port),
+				"--mcp-token", self.token,
+			]
 		if self.hide_bins:
 			args += ["-N", ",".join(self.hide_bins)]
 		args += self.extra_args
@@ -102,7 +106,8 @@ class PenelopeProcess:
 		)
 		os.close(slave)
 		os.set_blocking(self.master, False)
-		self.wait_mcp_ready(timeout)
+		if self.mcp:
+			self.wait_mcp_ready(timeout)
 		self.wait_listener_ready(timeout)
 		return self
 
@@ -131,6 +136,14 @@ class PenelopeProcess:
 
 	def text(self):
 		return strip_ansi(self.output)
+
+	def wait_text(self, needle, timeout=15):
+		deadline = time.time() + timeout
+		while time.time() < deadline:
+			self.pump(0.1)
+			if needle in self.text():
+				return True
+		return False
 
 	def write(self, data):
 		if isinstance(data, str):
