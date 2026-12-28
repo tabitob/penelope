@@ -4004,11 +4004,14 @@ class Session:
 					token = [rand(10) for _ in range(4)]
 
 					if self.OS == 'Unix':
+						# Brace group keeps multi-line commands/heredocs intact while
+						# still parsing the trailing marker before execution (so an
+						# interactive `read` cannot consume the marker as stdin).
 						cmd = (
 							f" {token[0]}={token[1]} {token[2]}={token[3]};"
 							f"printf ${token[0]}${token[2]};"
-							f"{initial_cmd};"
-							f"printf ${token[2]}${token[0]}\n".encode()
+							f"{{ {initial_cmd}\n"
+							f"printf ${token[2]}${token[0]}; }}\n".encode()
 						)
 
 					elif self.OS == 'Windows': # TODO fix logic

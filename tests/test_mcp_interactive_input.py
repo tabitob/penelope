@@ -149,7 +149,23 @@ def run_agent_tests():
 		p.pump(0.3)
 		assert "[MCP] input: agent-answer + Enter" in p.text(), p.text()[-2000:]
 
-		# 9. Validation errors.
+		# 9. Multi-line heredoc, multi-line script and trailing comment.
+		heredoc = "cat <<'EOF'\nHEREDOC_LINE_1\nHEREDOC_LINE_2\nEOF\necho AFTER_HEREDOC"
+		result = p.call_tool("exec_in_session", {"session_id": sid, "command": heredoc, "mode": "session"})
+		for needle in ("HEREDOC_LINE_1", "HEREDOC_LINE_2", "AFTER_HEREDOC"):
+			assert needle in result["output"], result
+		comment = p.call_tool("exec_in_session", {
+			"session_id": sid, "command": "echo COMMENT_OK # trailing comment", "mode": "session",
+		})
+		assert "COMMENT_OK" in comment["output"], comment
+		multi = p.call_tool("exec_in_session", {
+			"session_id": sid, "command": "X=one\necho MULTI=$X", "mode": "session",
+		})
+		assert "MULTI=one" in multi["output"], multi
+		p.pump(0.3)
+		assert "[MCP] cat <<'EOF'" in p.text(), p.text()[-2000:]
+
+		# 10. Validation errors.
 		for bad in ({}, {"key": "NotAKey"}, {"input": 123}):
 			try:
 				p.call_tool("send_input", {"session_id": sid, **bad})
@@ -157,7 +173,7 @@ def run_agent_tests():
 			except RuntimeError:
 				pass
 
-		# 10. Round-trip benchmark.
+		# 11. Round-trip benchmark.
 		rounds = 10
 		total = 0.0
 		for i in range(rounds):
