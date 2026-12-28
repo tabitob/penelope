@@ -99,6 +99,34 @@ def test_sigwinch_deadlock():
 		p.close()
 
 
+def test_max_sessions_warning():
+	p = PenelopeProcess(mcp=False, extra_args=["-C"])
+	targets = []
+	try:
+		p.start()
+		for _ in range(5):
+			before = p.text().count("Session ID")
+			targets.append(p.start_local_target(BASH_REVERSE_SHELL.format(port=p.listener_port), cwd="/tmp"))
+			assert wait_count(p, "Session ID", before, 15), p.text()[-3000:]
+		before = p.text().count("Rejected")
+		targets.append(p.start_local_target(BASH_REVERSE_SHELL.format(port=p.listener_port), cwd="/tmp"))
+		assert wait_count(p, "Rejected", before, 10), (
+			"expected max_sessions rejection warning\n" + p.text()[-3000:]
+		)
+		time.sleep(0.5)
+		p.pump(0.2)
+		assert p.text().count("Session ID") == 5, p.text()[-3000:]
+		print("PASS max-sessions-warning")
+	finally:
+		for t in targets:
+			try:
+				t.kill()
+				t.wait(timeout=2)
+			except Exception:
+				pass
+		p.close()
+
+
 def test_pending_connection_exit():
 	p = PenelopeProcess(mcp=False)
 	raw = None
@@ -121,6 +149,7 @@ def test_pending_connection_exit():
 
 def main():
 	test_sigwinch_deadlock()
+	test_max_sessions_warning()
 	test_pending_connection_exit()
 	return 0
 

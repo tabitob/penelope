@@ -40,6 +40,9 @@ def main():
 		assert p.wait_text("(Penelope)>", 10), p.text()[-3000:]
 
 		p.output = b""
+		p.write("mcp status\n")
+		assert p.wait_text("MCP server: not running", 8), p.text()[-3000:]
+
 		p.write(f"mcp on -p {p.mcp_port} -t {p.token}\n")
 		assert p.wait_text("MCP server listening", 10), p.text()[-3000:]
 		p.wait_mcp_ready(10)
@@ -92,6 +95,15 @@ def main():
 		p.output = b""
 		p.write("mcp status\n")
 		assert p.wait_text("MCP server: running", 8), p.text()[-3000:]
+
+		p.output = b""
+		p.write("mcp restart\n")
+		assert p.wait_text("MCP server stopped", 8), p.text()[-3000:]
+		assert p.wait_text("MCP server listening", 8), p.text()[-3000:]
+		p.wait_mcp_ready(10)
+		assert any(s["id"] == 1 for s in p.call_tool("list_sessions")["sessions"])
+
+		p.output = b""
 		p.write("mcp off\n")
 		assert p.wait_text("MCP server stopped", 8), p.text()[-3000:]
 		try:
@@ -101,6 +113,9 @@ def main():
 			raise
 		except Exception:
 			pass
+		p.output = b""
+		p.write("mcp off\n")
+		assert p.wait_text("MCP server is not running", 8), p.text()[-3000:]
 
 		p.write("exit\n")
 		assert p.wait_text("Exit Penelope?", 8), p.text()[-3000:]
