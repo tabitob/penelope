@@ -41,6 +41,8 @@ class ConfigTests(unittest.TestCase):
 	def test_parse_keybindings(self):
 		self.assertEqual(penelope.parse_keybinding("F12"), (b"\x1b[24~", "F12", ()))
 		self.assertEqual(penelope.parse_keybinding("Ctrl+L"), (b"\x0c", "Ctrl+L", ()))
+		self.assertEqual(penelope.parse_keybinding("Ctrl-C"), (b"\x03", "Ctrl+C", ()))
+		self.assertEqual(penelope.parse_keybinding("Ctrl-D"), (b"\x04", "Ctrl+D", ()))
 		self.assertEqual(penelope.parse_keybinding("Ctrl+]"), (b"\x1d", "Ctrl+]", ()))
 		self.assertEqual(penelope.parse_keybinding("Alt+x"), (b"\x1bx", "Alt+x", ()))
 		self.assertEqual(penelope.parse_keybinding("Enter"), (b"\r", "Enter", ()))

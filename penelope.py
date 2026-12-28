@@ -2361,15 +2361,11 @@ class Core:
 						escape = options.escape
 						is_escape = data == escape.get('sequence') or data in (escape.get('alternates') or ())
 
-						# While an MCP tool drives the interactive shell, the user's
-						# keystrokes would interleave with the captured command/output.
-						if getattr(session, 'mcp_executing', False):
-							if is_escape:
-								session.detach()
-							elif not getattr(session, '_mcp_input_warned', False):
-								logger.warning("MCP is executing a command in this session; keyboard input is ignored until it finishes")
-								session._mcp_input_warned = True
-							continue
+						# While an MCP tool drives the interactive shell, human input is
+						# forwarded to the same shell so either side can answer prompts.
+						# Record it for PTY sessions because password prompts disable echo.
+						if not is_escape and getattr(session, 'mcp_executing', False) and session.type == 'PTY':
+							session.record(data, _input=True)
 
 						# Only Raw sessions need this. A PTY target turns bracketed paste
 						# on itself and relies on the markers arriving intact, e.g. vim
@@ -2396,6 +2392,8 @@ class Core:
 								data = Messenger.message(Messenger.SHELL, data)
 
 							session.send(data, stdin=True)
+							if getattr(session, 'mcp_executing', False) and (b'\x03' in data or b'\x1c' in data):
+								session.interrupt_exec()
 					else:
 						logger.error("You shouldn't see this error; Please report it")
 
@@ -2794,6 +2792,8 @@ class Channel:
 		self._read, self._write = os.pipe()
 		self.can_use = True
 		self.active = True
+		self.interrupted = False
+		self.partial = b''
 		self.control = ControlQueue()
 		self._queue = queue.Queue()
 		self._writer = None
@@ -2940,11 +2940,11 @@ class Session:
 			self.uploaded_paths = {}
 			self.attaching = False
 			self.mcp_executing = False
-			self._mcp_input_warned = False
 			self._mcp_active = 0
 			self._mcp_lock = threading.Lock()
 			self._mirror = None
 			self._tmp_live = None
+			self._exec_interrupted = False
 
 			core.rlist.append(self)
 
@@ -3061,14 +3061,48 @@ class Session:
 		with self._mcp_lock:
 			self._mcp_active += 1
 			self.mcp_executing = True
-			self._mcp_input_warned = False
 
 	def mcp_end(self):
 		with self._mcp_lock:
 			self._mcp_active = max(0, self._mcp_active - 1)
 			if self._mcp_active == 0:
 				self.mcp_executing = False
-				self._mcp_input_warned = False
+
+	def interrupt_exec(self):
+		"""Wake an active exec_in_session early when Ctrl-C/Ctrl-\\ is sent."""
+		subchannel = getattr(self, 'subchannel', None)
+		if subchannel is not None and getattr(subchannel, 'active', False):
+			self._exec_interrupted = True
+			try:
+				subchannel.control << 'stop'
+			except Exception:
+				pass
+
+	def inject_input(self, data, label=None):
+		"""Send interactive input/keys to the live shell without taking exec lock.
+
+		Used by the MCP send_input tool so the agent can answer prompts or send
+		Ctrl-C while exec_in_session is still waiting on the same session.
+		"""
+		if not self or self.type == 'Readline' or not data:
+			return False
+		if self.agent:
+			try:
+				payload = Messenger.message(Messenger.SHELL, data)
+			except ValueError:
+				return False
+		else:
+			payload = data
+		if self.send(payload, stdin=True) is False:
+			return False
+		core.control << None
+		if self.mcp_executing and (b'\x03' in data or b'\x1c' in data):
+			self.interrupt_exec()
+		if label:
+			if self.is_attached:
+				stdout(f"\r\n[MCP] {label}\r\n".encode())
+			self.record(f"[MCP] {label}\n".encode(), _input=True)
+		return True
 
 	def _mirror_shell(self, data):
 		"""Mirror clean interactive-shell output to the attached user terminal."""
@@ -3938,6 +3972,9 @@ class Session:
 				return False
 
 			self.subchannel.control.clear()
+			self.subchannel.interrupted = False
+			self.subchannel.partial = b''
+			self._exec_interrupted = False
 			buffer = io.BytesIO()
 			_start = time.perf_counter()
 			initial_cmd = cmd
@@ -4039,6 +4076,17 @@ class Session:
 							logger.debug(f"Subchannel Control Queue: {command}")
 
 							if command == 'stop':
+								if getattr(self, '_exec_interrupted', False):
+									raw = buffer.getvalue()
+									if self._mirror:
+										s_idx = raw.find(self._mirror['start'])
+										if s_idx >= 0:
+											raw = raw[s_idx + len(self._mirror['start']):]
+										e_idx = raw.find(self._mirror['end'])
+										if e_idx >= 0:
+											raw = raw[:e_idx]
+									self.subchannel.interrupted = True
+									self.subchannel.partial = raw
 								self.subchannel.result = False
 								break
 
@@ -7265,7 +7313,7 @@ class MCPServer:
 			'required': ['session_id']},
 		 'annotations': {'title': 'Get session info', 'readOnlyHint': True, 'openWorldHint': True}},
 		{'name': 'exec_in_session',
-		 'description': 'Run a shell command in a session and return its output. WARNING: arbitrary command execution on the target. By default (mode="session") the command is typed into the interactive shell, so it runs with the same user/cwd/env/state the human user sees (e.g. after "su root"). mode="agent" runs a forked sh -c from the Python agent instead (faster, isolated from interactive shell state).',
+		 'description': 'Run a shell command in a session and return its output. WARNING: arbitrary command execution on the target. By default (mode="session") the command is typed into the interactive shell, so it runs with the same user/cwd/env/state the human user sees (e.g. after "su root"). If the command prompts for input (password, read, etc.), call send_input (concurrently if needed) to answer it or send Ctrl-C; the human user can also type in the attached session. mode="agent" runs a forked sh -c from the Python agent instead (faster, isolated from interactive shell state).',
 		 'inputSchema': {'type': 'object',
 			'properties': {'session_id': {'type': 'integer', 'description': 'Numeric session ID.'},
 				'command': {'type': 'string', 'description': 'Shell command to run on the target.'},
@@ -7274,6 +7322,16 @@ class MCPServer:
 				'timeout': {'type': 'number', 'description': 'Timeout in seconds (default: session timeout_long).'}},
 			'required': ['session_id', 'command']},
 		 'annotations': {'title': 'Exec in session', 'readOnlyHint': False,
+			'destructiveHint': True, 'openWorldHint': True}},
+		{'name': 'send_input',
+		 'description': 'Send text or a named key to the interactive shell of a session without waiting for exec_in_session. Works while exec_in_session is blocked on a prompt (it does not take the exec lock). Use it to answer password/read prompts or send Ctrl-C/Ctrl-D/Enter/Tab/Escape. Input sent by the agent is mirrored to the attached user terminal and session log as [MCP] input/key.',
+		 'inputSchema': {'type': 'object',
+			'properties': {'session_id': {'type': 'integer', 'description': 'Numeric session ID.'},
+				'input': {'type': 'string', 'description': 'Text to send to the shell.'},
+				'enter': {'type': 'boolean', 'description': 'Append Enter after input (default true).'},
+				'key': {'type': 'string', 'description': 'Named key to send instead of/with input, e.g. Ctrl-C, Ctrl-D, Enter, Tab, Escape, F12.'}},
+			'required': ['session_id']},
+		 'annotations': {'title': 'Send input to session', 'readOnlyHint': False,
 			'destructiveHint': True, 'openWorldHint': True}},
 		{'name': 'kill_session',
 		 'description': 'Kill (close) a session. Returns once the kill is scheduled.',
@@ -7431,8 +7489,49 @@ class MCPServer:
 				effective_mode = 'agent' if mode == 'agent' else 'fallback'
 				result = s.exec(cmd, value=True, timeout=timeout)
 			if result is False or result is None:
+				if getattr(s.subchannel, 'interrupted', False):
+					partial = getattr(s.subchannel, 'partial', b'') or b''
+					if isinstance(partial, bytes):
+						partial = partial.decode(errors='replace')
+					return {'output': partial.strip(), 'interrupted': True, 'mode': effective_mode}
 				return {'error': 'exec failed or session not ready', 'mode': effective_mode}
 			return {'output': result, 'mode': effective_mode}
+
+		if name == 'send_input':
+			s = self._require_session(args)
+			if s.type == 'Readline':
+				raise ValueError('send_input is not supported for Readline sessions')
+			key = args.get('key')
+			text = args.get('input')
+			if key in (None, '') and text is None:
+				raise ValueError('input or key is required')
+			enter = self._bool_arg(args, 'enter', True)
+			payload = b''
+			labels = []
+			if key not in (None, ''):
+				if not isinstance(key, str):
+					raise ValueError('key must be a string')
+				seq, label, _ = parse_keybinding(key)
+				payload += seq
+				labels.append(f'key: {label}')
+			if text is not None:
+				if not isinstance(text, str):
+					raise ValueError('input must be a string')
+				data = text.encode('utf-8')
+				if enter:
+					data += b'\r' if s.type == 'PTY' else b'\n'
+				payload += data
+				shown = text.replace('\r', '\\r').replace('\n', '\\n')
+				labels.append(f'input: {shown}' + (' + Enter' if enter else ''))
+			if not payload:
+				raise ValueError('nothing to send')
+			max_payload = Messenger.MAX_PAYLOAD - 16
+			if len(payload) > max_payload:
+				raise ValueError(f'input too long ({len(payload)} bytes, max {max_payload})')
+			label = '; '.join(labels)
+			if not s.inject_input(payload, label=label):
+				raise ValueError('could not send input to session')
+			return {'ok': True, 'sent': label}
 
 		if name == 'kill_session':
 			s = self._require_session(args)
@@ -8216,7 +8315,13 @@ def parse_keybinding(name):
 	if low in FKEY_SEQUENCES:
 		seq, alts = FKEY_SEQUENCES[low]
 		return seq.encode('utf-8'), low.upper(), tuple(a.encode('utf-8') for a in alts)
-	parts = [p.strip() for p in raw.split('+')]
+	if '+' in raw:
+		parts = [p.strip() for p in raw.split('+')]
+	elif '-' in raw and raw.split('-', 1)[0].strip().lower() in ('ctrl', 'control', 'c', 'alt', 'meta', 'm', 'shift', 's'):
+		mod, key = raw.split('-', 1)
+		parts = [mod.strip(), key.strip()]
+	else:
+		parts = [raw]
 	if len(parts) == 1:
 		s = parts[0]
 		if len(s) == 1:

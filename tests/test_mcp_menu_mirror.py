@@ -69,8 +69,8 @@ def main():
 			assert e.code == 401, e.code
 		tools = {t["name"] for t in p.mcp_request("tools/list")["result"]["tools"]}
 		assert tools == {
-			"list_sessions", "get_session_info", "exec_in_session", "kill_session",
-			"upload_to_session", "download_from_session",
+			"list_sessions", "get_session_info", "exec_in_session", "send_input",
+			"kill_session", "upload_to_session", "download_from_session",
 		}, tools
 
 		target = p.start_local_target(BASH_REVERSE_SHELL.format(port=p.listener_port), cwd="/tmp")

@@ -39,6 +39,16 @@ jobs:
       - name: MCP menu enable, same-session mirror and stop test
         run: python3 tests/test_mcp_menu_mirror.py
 
+  mcp-interactive:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Interactive MCP input (agent + non-agent PTY, benchmark)
+        run: python3 tests/test_mcp_interactive_input.py
+
   pty-upgrade:
     runs-on: ubuntu-latest
     strategy:
@@ -96,3 +106,5 @@ jobs:
         run: docker build -t penelope-target-sudo -f tests/docker/Dockerfile.sudo tests/docker
       - name: MCP same-session test (user -> root)
         run: python3 tests/test_mcp_session.py --target-image penelope-target-sudo --target-user tester --workdir /home/tester
+      - name: MCP interactive password prompt test (Docker)
+        run: python3 tests/test_mcp_interactive_docker.py --target-image penelope-target-sudo --workdir /home/tester
