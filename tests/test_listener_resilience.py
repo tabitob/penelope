@@ -127,6 +127,27 @@ def test_max_sessions_warning():
 		p.close()
 
 
+def test_sigterm_exit():
+	p = PenelopeProcess(mcp=False)
+	target = None
+	try:
+		p.start()
+		target = p.start_local_target(BASH_REVERSE_SHELL.format(port=p.listener_port), cwd="/tmp")
+		assert p.wait_text("Interacting with session", 25), p.text()[-3000:]
+		p.proc.send_signal(signal.SIGTERM)
+		ok, rc = wait_exit(p, 6)
+		assert ok and rc == 0, f"Penelope hung on SIGTERM (ok={ok}, rc={rc})\n{p.text()[-3000:]}"
+		print("PASS sigterm-exit")
+	finally:
+		if target is not None:
+			try:
+				target.kill()
+				target.wait(timeout=2)
+			except Exception:
+				pass
+		p.close()
+
+
 def test_pending_connection_exit():
 	p = PenelopeProcess(mcp=False)
 	raw = None
@@ -150,6 +171,7 @@ def test_pending_connection_exit():
 def main():
 	test_sigwinch_deadlock()
 	test_max_sessions_warning()
+	test_sigterm_exit()
 	test_pending_connection_exit()
 	return 0
 

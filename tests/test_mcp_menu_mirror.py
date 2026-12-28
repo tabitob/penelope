@@ -6,8 +6,11 @@ live session, and verifies that MCP session-mode commands run in the human's
 shell *and* are mirrored into the attached terminal.
 """
 
+import json
 import sys
 import time
+import urllib.error
+import urllib.request
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -47,6 +50,28 @@ def main():
 		assert p.wait_text("MCP server listening", 10), p.text()[-3000:]
 		p.wait_mcp_ready(10)
 		assert p.call_tool("list_sessions")["sessions"] == []
+
+		# Config persistence and protocol/auth checks.
+		mcp_cfg = Path(p.home) / ".penelope" / "mcp.json"
+		assert mcp_cfg.exists(), f"mcp.json was not persisted: {mcp_cfg}"
+		assert (mcp_cfg.stat().st_mode & 0o777) == 0o600, oct(mcp_cfg.stat().st_mode)
+		saved = json.loads(mcp_cfg.read_text(encoding="utf-8"))
+		assert saved["port"] == p.mcp_port and saved["token"] == p.token, saved
+		bad = urllib.request.Request(
+			f"http://127.0.0.1:{p.mcp_port}/",
+			data=b"{}",
+			headers={"Content-Type": "application/json", "Authorization": "Bearer wrong-token"},
+		)
+		try:
+			urllib.request.urlopen(bad, timeout=5)
+			raise AssertionError("unauthorized MCP request was accepted")
+		except urllib.error.HTTPError as e:
+			assert e.code == 401, e.code
+		tools = {t["name"] for t in p.mcp_request("tools/list")["result"]["tools"]}
+		assert tools == {
+			"list_sessions", "get_session_info", "exec_in_session", "kill_session",
+			"upload_to_session", "download_from_session",
+		}, tools
 
 		target = p.start_local_target(BASH_REVERSE_SHELL.format(port=p.listener_port), cwd="/tmp")
 		assert p.wait_text("Session ID", 25), p.text()[-3000:]
@@ -88,6 +113,19 @@ def main():
 		text = p.text()
 		assert "[MCP] echo MIRROR_TEST_123" in text, f"missing mirrored command:\n{text[-3000:]}"
 		assert "MIRROR_TEST_123" in text, f"missing mirrored output:\n{text[-3000:]}"
+
+		# A timed-out command must reset routing and leave the session usable.
+		try:
+			p.call_tool("exec_in_session", {
+				"session_id": 1, "command": "sleep 2", "mode": "session", "timeout": 0.2,
+			})
+			raise AssertionError("timed-out MCP command did not return an error")
+		except RuntimeError as e:
+			assert "exec failed" in str(e), e
+		after = p.call_tool("exec_in_session", {
+			"session_id": 1, "command": "echo AFTER_TIMEOUT", "mode": "session",
+		})
+		assert "AFTER_TIMEOUT" in after["output"], after
 
 		# Detach, inspect and stop MCP from the menu.
 		p.write(b"\x1b[24~")
