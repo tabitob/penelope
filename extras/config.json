@@ -1,0 +1,18 @@
+{
+  "options": {
+    "default_listener_port": 4444,
+    "no_upgrade": false
+  },
+  "keybindings": {
+    "detach": "F12",
+    "menu_shortcuts": {
+      "Ctrl+L": "sessions",
+      "Ctrl+K": "kill"
+    }
+  },
+  "mcp": {
+    "host": "127.0.0.1",
+    "port": 0,
+    "token": ""
+  }
+}

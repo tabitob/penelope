@@ -60,7 +60,7 @@ pipx install penelope-shell-handler
 ### Session Features
 |Feature|Unix-like target|Windows target|
 |-----------|:-------:|:-----:|
-|Auto-upgrade shell|PTY|readline(*)|
+|Auto-upgrade shell|PTY (Python agent, or script/perl/socat/expect/ruby when Python is absent)|readline(*)|
 |Real-time terminal resize|✅|❌|
 |Logging shell activity|✅|✅|
 |Download remote files/folders|✅|✅|
@@ -80,7 +80,8 @@ pipx install penelope-shell-handler
 - Serve files and folders over HTTP (`-s`)
 - Can be imported by Python exploits to handle shells in the same terminal (see [extras/exploit_examples](https://github.com/brightio/penelope/tree/main/extras/exploit_examples))
 - Can be used with Metasploit exploits by disabling the default handler with `set DisablePayloadHandler True`
-- Expose live sessions to an MCP client like Claude Code with the `--mcp` switch (local HTTP, token-authenticated), driving the same shells alongside you
+- Expose live sessions to an MCP client like Claude Code with the `--mcp` switch (local HTTP, token-authenticated), driving the same shells alongside you. MCP commands and transfers run inside the interactive shell by default, so the user/cwd/state you changed (for example `su root` or `cd`) is shared with the AI
+- User-editable JSON config (`~/.penelope/config.json`) for options, keybindings and MCP defaults, in addition to the Python `peneloperc`
 
 ### Modules
 
@@ -212,7 +213,8 @@ Notes:
 ||`cd`|Show or change the session's remote working directory (the one used for transfers)|
 ||`lcd`|Show or change Penelope's local working directory|
 ||`SET`|Show or set option values|
-||`reload`|Reload the rc file|
+||`reload`|Reload `config.json` and the rc file|
+||`config`|Show/create the user config file (`config`, `config init`, `config reload`)|
 ||`reset`|Reset the local terminal|
 ||`DEBUG`|Open the debug console|
 ||`exit` \| `quit` \| `q` \| `Ctrl+D`|Exit Penelope|
@@ -250,6 +252,7 @@ Misc:
   -ms, --max-sessions           Max active sessions per host (default 5, 0 = reject all new)
   -C, --no-attach               Do not auto-attach on new sessions
   -U, --no-upgrade              Disable shell auto-upgrade
+  --no-standalone-python        Do not offer to download standalone Python when the target has no Python
   -H, --keep-history            Keep target shell history (do not set HISTFILE=/dev/null)
   -O, --oscp-safe               Enable OSCP-safe mode
   --no-disk                     Keep all state in RAM (tmpfs); nothing persists to disk
@@ -285,6 +288,7 @@ Penelope is designed to provide direct and flexible interaction with remote shel
 - **Unencrypted connections:** Standard reverse and bind shell connections are not encrypted. Avoid using them over untrusted networks unless the traffic is protected by a secure tunnel or VPN.
 
 - **MCP server (`--mcp`):** When enabled, the MCP server grants full control over every active session (command execution, file transfer) to any client holding the bearer token, which is stored in `~/.penelope/mcp.json` (`0600`). It binds to `127.0.0.1` and is token-authenticated. Keep the token secret and avoid exposing the server on untrusted networks.
+- **MCP same-session mode:** By default MCP `exec_in_session` types into the interactive shell (`mode="session"`) and transfers use the same shell (`same_session=true`), so the AI inherits the current user/cwd/env. While an MCP tool is driving the session, keyboard input in that attached session is ignored until the command finishes (the detach key still works). Use `mode="agent"` / `same_session=false` to run isolated from the interactive shell instead.
 
 > ⚖️ **Disclaimer:** Penelope is intended for authorized security testing, research and educational purposes only. Do not use it against systems without explicit permission.
 
@@ -315,7 +319,7 @@ If you want to avoid accidental rule violations, use the `-O / --oscp-safe` swit
 
 ### ► How can I return from the remote shell to the Main Menu?
 It depends on the type of shell upgrade in use:
-* PTY: press `F12`
+* PTY: press `F12` (configurable via `keybindings.detach` in `~/.penelope/config.json`)
 * Readline: send EOF (`Ctrl-D`)
 * Raw: send SIGINT (`Ctrl-C`)
 
@@ -323,11 +327,34 @@ In any case, the correct key is always displayed when you attach to a session. F
 
 ![F12](https://github.com/user-attachments/assets/87da0eec-0d78-4f1b-8e82-f3ebe9cacf5e)
 
-### ► How can I customize Penelope (change default options, create custom modules, etc.)?
-See [peneloperc](https://github.com/brightio/penelope/blob/main/extras/peneloperc)
+### ► How can I customize Penelope (change default options, keybindings, create custom modules, etc.)?
+Use the JSON config file at `~/.penelope/config.json` (run `config init` in the Main Menu to create a template):
+
+```json
+{
+  "options": {
+    "default_listener_port": 4444,
+    "no_upgrade": false
+  },
+  "keybindings": {
+    "detach": "F12",
+    "menu_shortcuts": {
+      "Ctrl+L": "sessions",
+      "Ctrl+K": "kill"
+    }
+  },
+  "mcp": {
+    "host": "127.0.0.1",
+    "port": 0,
+    "token": ""
+  }
+}
+```
+
+`keybindings.detach` (alias `keybindings.menu`) accepts names such as `F1`-`F12`, `Ctrl+P`, `Ctrl+]`, `Alt+x`, `Enter`, `Tab`, `Esc`, `Space`, `Up`, `Down`, `Left`, `Right`, `Home`, `End`, `PgUp`, `PgDn`, `Insert`, `Delete`, or `raw:<escape sequence>`. `keybindings.menu_shortcuts` maps a key to a Main Menu command (executed when pressed at an empty prompt). `options` accepts any option shown by `SET`. Run `config reload` or `reload` after editing. See also [extras/config.json](https://github.com/brightio/penelope/blob/main/extras/config.json) and [peneloperc](https://github.com/brightio/penelope/blob/main/extras/peneloperc) for Python-based customization.
 
 ### ► Why aren’t my current working directory or user preserved when I use menu commands like download/upload?
-This usually means you opened a new interactive shell, possibly under a different user. The Penelope agent only tracks the directory of the initial shell and keeps the permissions of the user from that first shell. The best workaround is to `cd /tmp` before opening a new shell, or, if you switched users, spawn a new reverse shell as the new user.
+MCP tools default to the interactive shell (`mode="session"` / `same_session=true`), so `su root` and `cd` done in the session are shared with the AI. Menu commands and `mode="agent"` / `same_session=false` still run through the Python agent process, which keeps the user/cwd from when the agent was deployed. The best workaround for those is to `cd /tmp` before opening a new shell, or, if you switched users, spawn a new reverse shell as the new user.
 
 ### ► How can I contribute?
 Your contributions are invaluable! If you’d like to help, please report bugs, unexpected behaviors, or share new ideas. You can also submit pull requests but avoid making commits from IDEs that enforce PEP8 and unintentionally restructure the entire codebase.

@@ -1,0 +1,74 @@
+name: Tests
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  config:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Config and keybinding tests
+        run: python3 tests/test_config.py -v
+
+  pty-upgrade:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: none
+            tools: ""
+            expect: fallback
+          - name: bash-only
+            tools: "bash"
+            expect: fallback
+          - name: bash-perl
+            tools: "bash perl"
+            expect: perl
+          - name: script
+            tools: "util-linux-misc"
+            expect: script
+          - name: perl
+            tools: "perl"
+            expect: perl
+          - name: socat
+            tools: "socat"
+            expect: socat
+          - name: expect
+            tools: "expect"
+            expect: expect
+          - name: ruby
+            tools: "ruby"
+            expect: ruby
+          - name: python
+            tools: "python3"
+            expect: agent
+          - name: python-script
+            tools: "python3 util-linux-misc"
+            expect: agent
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Build target image
+        run: docker build -t penelope-target:${{ matrix.name }} --build-arg TOOLS="${{ matrix.tools }}" tests/docker
+      - name: PTY upgrade test
+        run: python3 tests/test_pty_upgrade.py --target-image penelope-target:${{ matrix.name }} --expect-tool "${{ matrix.expect }}"
+
+  mcp-session:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Build sudo target image
+        run: docker build -t penelope-target-sudo -f tests/docker/Dockerfile.sudo tests/docker
+      - name: MCP same-session test (user -> root)
+        run: python3 tests/test_mcp_session.py --target-image penelope-target-sudo --target-user tester --workdir /home/tester

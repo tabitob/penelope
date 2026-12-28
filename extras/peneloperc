@@ -5,6 +5,11 @@
 # This file is loaded automatically by Penelope at startup.
 # To enable it, place this file at:
 #   ~/.penelope/peneloperc
+#
+# A structured JSON config is also loaded first from:
+#   ~/.penelope/config.json
+# (see extras/config.json and the `config` Main Menu command).
+# This file is loaded afterwards and can override anything it sets.
 # ------------------------------------------------------------
 
 # options.escape = {'sequence':b'\x10', 'key':'Ctrl+P'}		# Change the Main Menu escape key from F12 to Ctrl+P
