@@ -49,6 +49,18 @@ jobs:
       - name: Interactive MCP input (agent + non-agent PTY, benchmark)
         run: python3 tests/test_mcp_interactive_input.py
 
+  mcp-fullscreen:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.x"
+      - name: Install interactive tools
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq vim tmux less
+      - name: MCP fullscreen TUI test (vim, less, tmux)
+        run: python3 tests/test_mcp_fullscreen.py
+
   pty-upgrade:
     runs-on: ubuntu-latest
     strategy:

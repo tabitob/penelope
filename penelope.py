@@ -2424,6 +2424,7 @@ class Core:
 										if not _value: # TEMP
 											readable.kill()
 											break
+										readable._observe_alt_screen(_value)
 										if target is readable.subchannel:
 											readable._mirror_shell(_value)
 										target.write(_value)
@@ -2439,6 +2440,7 @@ class Core:
 								logger.debug(f"Agent framing error on session {readable.id}: {e}")
 								readable.kill()
 						else:
+							readable._observe_alt_screen(data)
 							if target is readable.subchannel:
 								readable._mirror_shell(data)
 							target.write(data)
@@ -2945,6 +2947,8 @@ class Session:
 			self._mirror = None
 			self._tmp_live = None
 			self._exec_interrupted = False
+			self.alternate_buffer = False
+			self._alt_scan_buf = b''
 
 			core.rlist.append(self)
 
@@ -3068,6 +3072,17 @@ class Session:
 			if self._mcp_active == 0:
 				self.mcp_executing = False
 
+	def _observe_alt_screen(self, data):
+		"""Track DEC alternate-screen sequences so input annotations don't corrupt TUIs."""
+		scan = self._alt_scan_buf + data
+		if (b'\x1b[?1049h' in scan or b'\x1b[?47h' in scan
+				or b'\x1b[?1047h' in scan or b'\x1b[?1h' in scan):
+			self.alternate_buffer = True
+		if (b'\x1b[?1049l' in scan or b'\x1b[?47l' in scan
+				or b'\x1b[?1047l' in scan or b'\x1b[?1l' in scan):
+			self.alternate_buffer = False
+		self._alt_scan_buf = scan[-16:]
+
 	def interrupt_exec(self):
 		"""Wake an active exec_in_session early when Ctrl-C/Ctrl-\\ is sent."""
 		subchannel = getattr(self, 'subchannel', None)
@@ -3099,7 +3114,7 @@ class Session:
 		if self.mcp_executing and (b'\x03' in data or b'\x1c' in data):
 			self.interrupt_exec()
 		if label:
-			if self.is_attached:
+			if self.is_attached and not self.alternate_buffer:
 				stdout(f"\r\n[MCP] {label}\r\n".encode())
 			self.record(f"[MCP] {label}\n".encode(), _input=True)
 		return True
@@ -7332,7 +7347,9 @@ class MCPServer:
 			'properties': {'session_id': {'type': 'integer', 'description': 'Numeric session ID.'},
 				'input': {'type': 'string', 'description': 'Text to send to the shell.'},
 				'enter': {'type': 'boolean', 'description': 'Append Enter after input (default true).'},
-				'key': {'type': 'string', 'description': 'Named key to send instead of/with input, e.g. Ctrl-C, Ctrl-D, Enter, Tab, Escape, F12.'}},
+				'key': {'type': 'string', 'description': 'Named key to send instead of/with input, e.g. Ctrl-C, Ctrl-D, Enter, Tab, Escape, F12.'},
+				'keys': {'type': 'array', 'items': {'type': 'string'},
+					'description': 'Sequence of named keys sent in order, e.g. ["Ctrl-b", "d"] for tmux or ["Ctrl-A", "x"] for QEMU.'}},
 			'required': ['session_id']},
 		 'annotations': {'title': 'Send input to session', 'readOnlyHint': False,
 			'destructiveHint': True, 'openWorldHint': True}},
@@ -7505,18 +7522,32 @@ class MCPServer:
 			if s.type == 'Readline':
 				raise ValueError('send_input is not supported for Readline sessions')
 			key = args.get('key')
+			keys = args.get('keys')
 			text = args.get('input')
-			if key in (None, '') and text is None:
-				raise ValueError('input or key is required')
+			if key in (None, '') and not keys and text is None:
+				raise ValueError('input, key or keys is required')
 			enter = self._bool_arg(args, 'enter', True)
 			payload = b''
 			labels = []
+			key_labels = []
+			if keys not in (None, []):
+				if not isinstance(keys, list) or not all(isinstance(k, str) for k in keys):
+					raise ValueError('keys must be a list of strings')
+				for k in keys:
+					seq, label, _ = parse_keybinding(k)
+					payload += seq
+					key_labels.append(label)
 			if key not in (None, ''):
 				if not isinstance(key, str):
 					raise ValueError('key must be a string')
 				seq, label, _ = parse_keybinding(key)
 				payload += seq
-				labels.append(f'key: {label}')
+				key_labels.append(label)
+			if key_labels:
+				if len(key_labels) == 1 and not keys:
+					labels.append(f'key: {key_labels[0]}')
+				else:
+					labels.append('keys: ' + ', '.join(key_labels))
 			if text is not None:
 				if not isinstance(text, str):
 					raise ValueError('input must be a string')
